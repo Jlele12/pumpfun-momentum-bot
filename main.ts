@@ -16,19 +16,20 @@ const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // never pay the tx fee for a 
 const MIN_REAL_SOL = LAMPORTS_PER_SOL / 4n; // a coin needs 0.25 SOL of real reserve before entry
 const BUY_SLIPPAGE_BPS = 5_000; // wide: a refused buy is a wasted slot, not a saved loss
 const SELL_SLIPPAGE_BPS = 5_000;
-const TP_BPS = 8_000n; // sell a position worth +80% over cost
-const SL_BPS = 1_500n; // sell a position worth -15% under cost
+const TP_BPS = 20_000n; // cap: sell a position worth +200% over cost
+const SL_BPS = 4_000n; // sell a position worth -40% under cost
 const TRAIL_ARM_BPS = 3_000n; // once up 30% from cost, exit on a 25% fall from the peak value
 const TRAIL_DROP_BPS = 2_500n;
-const MAX_HOLD_SLOTS = 3_600n; // time stop: about three hours of slots
-const STALE_SLOTS = 900n; // no trades for this many slots: exit
+const MAX_HOLD_SLOTS = 999_999n; // no time stop: ride the curve to its end
+const STALE_SLOTS = 999_999n; // no stale exit: a quiet curve is held, not dumped
 const FLOW_WINDOW = 8n; // recent-trades window for the entry filter
 const MIN_FLOW_LAMPORTS = 100_000_000n; // window net inflow must clear this
 const EXIT_FLOW_LAMPORTS = -150_000_000n; // heavy recent outflow: exit a held coin
+const MIN_MOM_BPS = 300n; // the window's price must be up at least this over its start to enter
 const MAX_OPEN = 5;
 
 /** Per-mint tape the bot keeps: recent flow, last slot with a trade, entry price. */
-const tape = new Map<Pubkey, { buys: bigint[]; sells: bigint[]; slots: number[]; lastTradeSlot: number }>();
+const tape = new Map<Pubkey, { buys: bigint[]; sells: bigint[]; slots: number[]; priceNums: [bigint, bigint][]; lastTradeSlot: number }>();
 
 /** Positions this bot opened: entry cost basis and peak value per mint (fills set them). */
 const basis = new Map<Pubkey, { cost: bigint; peak: bigint }>();
@@ -62,19 +63,22 @@ await runBot({
       let t = tape.get(e.mint);
       if (e.event === 'TradeEvent') {
         if (t === undefined) {
-          t = { buys: [], sells: [], slots: [], lastTradeSlot: batch.slot };
+          t = { buys: [], sells: [], slots: [], priceNums: [], lastTradeSlot: batch.slot };
           tape.set(e.mint, t);
         }
         const amt = BigInt(e.sol_amount);
+        const c0 = state.curves.get(e.mint);
+        if (c0 !== undefined && c0.virtual_token_reserves !== 0n) t.priceNums.push([c0.virtual_quote_reserves, c0.virtual_token_reserves]);
         if (e.is_buy) t.buys.push(amt);
         else t.sells.push(amt);
         t.slots.push(batch.slot);
         t.lastTradeSlot = batch.slot;
-        // keep the window small: drop the oldest pair once past the window
+        // keep the window small: drop the oldest entry once past the window
         if (t.buys.length > Number(FLOW_WINDOW)) {
           t.buys.shift();
           t.sells.shift();
         }
+        if (t.priceNums.length > Number(FLOW_WINDOW)) t.priceNums.shift();
       } else if (e.event === 'CompleteEvent') {
         tape.delete(e.mint);
         basis.delete(e.mint);
@@ -88,8 +92,10 @@ await runBot({
       const c = state.curves.get(mint);
       if (c === undefined || c.complete) continue; // the harness closes completed curves itself
       const price = priceLamports(state, mint);
-      if (price === undefined) continue;
-      const value = (BigInt(holding.token_amount) * price) / LAMPORTS_PER_SOL;
+      // value of the held tokens in lamports: token_amount * quote_reserves / token_reserves
+      // (never via a truncated per-token price: pump.fun tokens price below 1 lamport, which
+      // truncates to 0 and would read every position as worthless)
+      const value = (BigInt(holding.token_amount) * c.virtual_quote_reserves) / (c.virtual_token_reserves > 0n ? c.virtual_token_reserves : 1n);
       const pos = basis.get(mint);
       const cost = pos?.cost ?? BigInt(holding.cost_lamports);
       if (pos === undefined || value > pos.peak) basis.set(mint, { cost, peak: value > (pos?.peak ?? 0n) ? value : (pos?.peak ?? value) });
@@ -136,6 +142,18 @@ await runBot({
         continue;
       }
       if (flowLamports(mint) < MIN_FLOW_LAMPORTS) {
+        skipped.add(mint);
+        continue;
+      }
+      const tt = tape.get(mint);
+      if (tt === undefined || tt.priceNums.length < 3) continue; // too thin a tape to read
+      // price = virtual_quote / virtual_token; compare without integer truncation:
+      // mom = (q_now * t_then * 10000) / (q_then * t_now), in bps of the start price
+      const P0 = tt.priceNums[0], Pn = tt.priceNums.at(-1);
+      const mom = P0 !== undefined && P0[1] > 0n && Pn[0] > 0n
+        ? ((Pn[0] * P0[1] * 10_000n) / (P0[0] * Pn[1])) - 10_000n
+        : 0n;
+      if (mom < MIN_MOM_BPS) {
         skipped.add(mint);
         continue;
       }
